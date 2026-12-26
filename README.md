@@ -31,6 +31,34 @@ Run one Container Apps job per flavor and make its KEDA scale rule match the fla
 
 Local build: `docker buildx build -f Dockerfile.github --target pulumi .`
 
+## Environment variables
+
+Set these on the container (store the tokens as Container Apps secrets). The container exits with
+`error: missing <VAR> environment variable` when a required one is absent.
+
+### GitHub Actions runner (`github-actions-runner`)
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `GITHUB_PAT` | yes | PAT used to request a runner registration token. Fine-grained: repo `Administration: read & write` (or org `Self-hosted runners: read & write`). Removed from the environment before the runner starts. |
+| `GH_URL` | yes | Where the runner registers: `https://github.com/<owner>/<repo>` or `https://github.com/<org>`. |
+| `REGISTRATION_TOKEN_API_URL` | yes | Must match `GH_URL`: `https://api.github.com/repos/<owner>/<repo>/actions/runners/registration-token` or `https://api.github.com/orgs/<org>/actions/runners/registration-token`. |
+| `RUNNER_LABELS` | no | Comma-separated runner labels. Default: the image flavor (`base`, `nodejs`, `dotnet`, `pulumi`). |
+
+### Azure Pipelines agent (`azure-devops-runner`)
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `AZP_URL` | yes | Organization URL, e.g. `https://dev.azure.com/<org>`. |
+| `AZP_TOKEN` | yes, unless `AZP_TOKEN_FILE` | PAT with `Agent Pools: Read & manage`. Hidden from pipeline jobs. |
+| `AZP_TOKEN_FILE` | no | Path to a file holding the PAT, used instead of `AZP_TOKEN`. |
+| `AZP_POOL` | no | Agent pool name. Default: `Default`. |
+| `AZP_AGENT_NAME` | no | Agent name. Default: the container hostname. |
+| `AZP_WORK` | no | Work directory. Default: `/azp/_work`. |
+| `AZP_PLACEHOLDER` | no | Set to `1` to register the agent and exit without running a job, leaving it in the pool so KEDA can scale from zero. |
+
+`RUNNER_FLAVOR` is set by each image (and becomes an Azure DevOps agent capability); don't override it.
+
 ### Limits on Azure Container Apps
 
 There is no Docker daemon and no privileged mode, so `docker build`, `container:` / `services:` jobs,
