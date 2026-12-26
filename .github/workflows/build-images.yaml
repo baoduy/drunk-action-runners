@@ -4,6 +4,8 @@ on:
   push:
     branches: ["main"]
   workflow_dispatch: {}
+  schedule:
+    - cron: "0 2 1 * *" # monthly: pick up OS, Azure CLI, Node/.NET patch and security updates
 
 # Prevent multiple runs and cancel in-progress runs when new commits are pushed
 concurrency:
@@ -11,113 +13,194 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
-  build:
+  version:
     runs-on: ubuntu-latest
-
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      agent_version: ${{ steps.azp.outputs.agent_version }}
+      agent_sha_x64: ${{ steps.azp.outputs.agent_sha_x64 }}
+      agent_sha_arm64: ${{ steps.azp.outputs.agent_sha_arm64 }}
+      runner_version: ${{ steps.azp.outputs.runner_version }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      # Versioning
+      # Always bumps from the latest v* tag, even with no new commits (monthly rebuild):
+      # (MAJOR) / (MINOR) in a commit subject since that tag bumps major / minor, else patch.
       - name: Calculate version
         id: version
-        uses: paulhatch/semantic-version@v5.4.0
-        with:
-          tag_prefix: "v"
-          major_pattern: "(MAJOR)"
-          minor_pattern: "(MINOR)"
-          version_format: "${major}.${minor}.${patch}"
-          bump_each_commit: false
-          search_commit_body: false
+        run: |
+          last="$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n1)"
+          IFS=. read -r major minor patch <<< "${last:-v0.0.0}"
+          major="${major#v}"
+          subjects="$(git log --format=%s ${last:+"$last"..HEAD})"
+          if grep -qF '(MAJOR)' <<< "$subjects"; then major=$((major + 1)); minor=0; patch=0
+          elif grep -qF '(MINOR)' <<< "$subjects"; then minor=$((minor + 1)); patch=0
+          else patch=$((patch + 1)); fi
+          echo "version=$major.$minor.$patch" >> "$GITHUB_OUTPUT"
+          echo "${last:-none} -> $major.$minor.$patch"
 
-      - name: Set NEXT_VERSION
-        run: echo "NEXT_VERSION=${{ steps.version.outputs.version }}" >> $GITHUB_ENV
+      # Every build bakes the newest Azure Pipelines agent (checksums from its release notes)
+      # and the newest GitHub runner base image.
+      - name: Resolve latest agent and runner
+        id: azp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rel="$(gh api repos/microsoft/azure-pipelines-agent/releases/latest --jq '.tag_name + "\n" + .body')"
+          ver="$(head -n1 <<< "$rel")"; ver="${ver#v}"
+          sha() { grep -F "vsts-agent-$1-$ver.tar.gz" <<< "$rel" | grep -oE '\b[0-9a-f]{64}\b' | head -n1; }
+          x64="$(sha linux-x64)"; arm64="$(sha linux-arm64)"
+          test -n "$ver" && test -n "$x64" && test -n "$arm64"
+          { echo "agent_version=$ver"; echo "agent_sha_x64=$x64"; echo "agent_sha_arm64=$arm64"; } >> "$GITHUB_OUTPUT"
+          echo "Azure Pipelines agent $ver"
+          runner="$(gh api repos/actions/runner/releases/latest --jq .tag_name)"
+          runner="${runner#v}"; test -n "$runner"
+          echo "runner_version=$runner" >> "$GITHUB_OUTPUT"
+          echo "GitHub Actions runner $runner"
 
-      - name: Set DOCKER_USERNAME
-        run: echo "DOCKER_USERNAME=${{ secrets.DOCKER_USERNAME }}" >> $GITHUB_ENV
-
-      - name: Print the version
-        run: echo ${{ steps.version.outputs.version }}
-
-      # Setup docker buildx for multi-arch builds
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+  # Each arch builds natively (no QEMU) and pushes by digest; `merge` joins them
+  # into one multi-arch tag on Docker Hub and GHCR.
+  build:
+    needs: version
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - { file: Dockerfile.azure-pipelines, name: azure-devops-runner }
+          - { file: Dockerfile.github, name: github-actions-runner }
+        flavor: [base, nodejs, dotnet, pulumi]
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
-          username: ${{ env.DOCKER_USERNAME }}
+          username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Detect file changes
-      #- name: Detect file changes
-      #  uses: dorny/paths-filter@v2
-      #  id: changes
-      #  with:
-      #    filters: |
-      #      azure-pipelines:
-      #          - 'Dockerfile.azure-pipelines'
-      #          - 'azure-pipelines-agent/**'
-      #      github:
-      #          - 'Dockerfile.github'
-      #          - 'github-actions-runner/**'
-
-      # Build and Push Images
-      - name: Build and Push AzureDevOps image (multi-arch)
-        #if: steps.changes.outputs.azure-pipelines == 'true'
-        uses: docker/build-push-action@v5
+      - name: Build and push ${{ matrix.image.name }} ${{ matrix.flavor }} (${{ matrix.platform.arch }})
+        id: build
+        uses: docker/build-push-action@v7
         with:
-          file: ./Dockerfile.azure-pipelines
-          platforms: linux/amd64,linux/arm64
-          push: true
-          cache-from: type=gha,scope=azure-devops-runner
-          cache-to: type=gha,mode=max,scope=azure-devops-runner
-          tags: |
-            ${{ env.DOCKER_USERNAME }}/azure-devops-runner:latest
-            ${{ env.DOCKER_USERNAME }}/azure-devops-runner:${{ env.NEXT_VERSION }}
-            ghcr.io/${{ github.repository_owner }}/azure-devops-runner:latest
-            ghcr.io/${{ github.repository_owner }}/azure-devops-runner:${{ env.NEXT_VERSION }}
+          file: ./${{ matrix.image.file }}
+          target: ${{ matrix.flavor }}
+          platforms: linux/${{ matrix.platform.arch }}
+          # Scheduled runs skip the layer cache, or unchanged files would reuse stale apt/tool layers.
+          no-cache: ${{ github.event_name == 'schedule' }}
+          pull: true
+          # AZP_* only matter to Dockerfile.azure-pipelines, RUNNER_VERSION to Dockerfile.github.
+          build-args: |
+            RUNNER_VERSION=${{ needs.version.outputs.runner_version }}
+            AZP_AGENT_VERSION=${{ needs.version.outputs.agent_version }}
+            AZP_AGENT_SHA256_X64=${{ needs.version.outputs.agent_sha_x64 }}
+            AZP_AGENT_SHA256_ARM64=${{ needs.version.outputs.agent_sha_arm64 }}
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.flavor }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.flavor }}-${{ matrix.platform.arch }}
+          outputs: type=image,"name=${{ secrets.DOCKER_USERNAME }}/${{ matrix.image.name }},ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}",push-by-digest=true,name-canonical=true,push=true
 
-      - name: Build and Push GitHub Actions image (multi-arch)
-        #if: steps.changes.outputs.github == 'true'
-        uses: docker/build-push-action@v5
-        with:
-          file: ./Dockerfile.github
-          platforms: linux/amd64,linux/arm64
-          push: true
-          cache-from: type=gha,scope=github-actions-runner
-          cache-to: type=gha,mode=max,scope=github-actions-runner
-          tags: |
-            ${{ env.DOCKER_USERNAME }}/github-actions-runner:latest
-            ${{ env.DOCKER_USERNAME }}/github-actions-runner:${{ env.NEXT_VERSION }}
-            ghcr.io/${{ github.repository_owner }}/github-actions-runner:latest
-            ghcr.io/${{ github.repository_owner }}/github-actions-runner:${{ env.NEXT_VERSION }}
-
-      #Create Github Release
-      - name: Create Release
-        #if: steps.changes.outputs.azure-pipelines == 'true' || steps.changes.outputs.github == 'true'
-        id: create_release
-        uses: actions/create-release@v1
+      - name: Export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - uses: actions/upload-artifact@v7
         with:
-          tag_name: v${{ env.NEXT_VERSION }}
-          release_name: Release v${{ env.NEXT_VERSION }}
-          draft: false
-          prerelease: false
+          name: digests-${{ matrix.image.name }}-${{ matrix.flavor }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [azure-devops-runner, github-actions-runner]
+        flavor: [base, nodejs, dotnet, pulumi]
+    env:
+      # base keeps the original :latest / :<version> tags so existing jobs keep working;
+      # flavors are tags in the same repo: :<flavor> / :<flavor>-<version>.
+      TAG_LATEST: ${{ matrix.flavor == 'base' && 'latest' || matrix.flavor }}
+      TAG_VERSION: ${{ matrix.flavor == 'base' && needs.version.outputs.version || format('{0}-{1}', matrix.flavor, needs.version.outputs.version) }}
+      HUB_IMAGE: ${{ secrets.DOCKER_USERNAME }}/${{ matrix.image }}
+      GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.image }}-${{ matrix.flavor }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifests
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          digests=(*)
+          test "${#digests[@]}" -eq 2  # one digest per arch
+          for img in "$HUB_IMAGE" "$GHCR_IMAGE"; do
+            docker buildx imagetools create \
+              -t "$img:$TAG_LATEST" -t "$img:$TAG_VERSION" \
+              "${digests[@]/#/$img@sha256:}"
+            docker buildx imagetools inspect "$img:$TAG_VERSION"
+          done
+
+  release:
+    needs: [version, merge]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Release v$VERSION" \
+            --generate-notes

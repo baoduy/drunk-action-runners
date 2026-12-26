@@ -1,40 +1,42 @@
-# Azure Pipelines self-hosted agent.
+# Azure Pipelines self-hosted agent. Build one flavor with --target:
+#   base | nodejs | dotnet | pulumi (nodejs + pulumi + helm/kubectl/kubelogin)
+# Every flavor: Azure CLI, gh, git, jq, curl, zip/unzip, ssh, python3, sudo.
 # Built for the target platform (no --platform=$BUILDPLATFORM: that pin makes
 # every arch tag contain build-host binaries).
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    AZP_WORK=/azp/_work
+    AZP_WORK=/azp/_work \
+    RUNNER_FLAVOR=base
 
-# libicu74 matches ubuntu 24.04 (noble); bump it with the base image.
-# Microsoft's apt key is stored ASCII-armored so gnupg is not needed at build time.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        git \
-        iputils-ping \
-        jq \
-        libatomic1 \
-        libicu74 \
-        lsb-release && \
-    install -d -m 0755 /etc/apt/keyrings && \
-    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
-        -o /etc/apt/keyrings/microsoft.asc && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ $(. /etc/os-release && echo "$VERSION_CODENAME") main" \
-        > /etc/apt/sources.list.d/azure-cli.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends azure-cli && \
-    apt-get purge -y --auto-remove && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* && \
-    find /opt/az -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh base
 
-# Non-root: the agent only needs to own /azp.
+# Agent baked in so each job skips the agent download. It still self-updates when
+# Azure DevOps demands a newer version, which is why /azp is agent-owned.
+# CI passes the latest release here on every build; these defaults are for local builds.
+# https://github.com/microsoft/azure-pipelines-agent/releases
+ARG AZP_AGENT_VERSION=5.282.0
+ARG AZP_AGENT_SHA256_X64=d7a8f9cc0241dbd2d1b26b7ee225ca518fd07e62176aa04668ef1a90a9e41188
+ARG AZP_AGENT_SHA256_ARM64=aafb00197384cfb9923e8c969205991d3a5b88d84b3be39257ebe8e5e89b47a8
+
+# Non-root agent with passwordless sudo, like the GitHub runner image, so a
+# pipeline can still `sudo apt-get install` something this image lacks.
 RUN useradd --create-home --shell /bin/bash agent && \
+    echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent && \
+    chmod 0440 /etc/sudoers.d/agent && \
+    case "$(dpkg --print-architecture)" in \
+        amd64) pkg=linux-x64;   sha="$AZP_AGENT_SHA256_X64" ;; \
+        arm64) pkg=linux-arm64; sha="$AZP_AGENT_SHA256_ARM64" ;; \
+        *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL -o /tmp/agent.tgz \
+        "https://download.agent.dev.azure.com/agent/${AZP_AGENT_VERSION}/vsts-agent-${pkg}-${AZP_AGENT_VERSION}.tar.gz" && \
+    echo "$sha  /tmp/agent.tgz" | sha256sum -c - && \
     mkdir -p "$AZP_WORK" && \
+    tar -xzf /tmp/agent.tgz -C /azp --no-same-owner && \
+    rm /tmp/agent.tgz && \
     chown -R agent:agent /azp
 
 WORKDIR /azp
@@ -44,3 +46,35 @@ COPY --chown=agent:agent --chmod=0755 azure-pipelines-agent/start.sh .
 USER agent
 
 ENTRYPOINT [ "./start.sh" ]
+
+# RUNNER_FLAVOR becomes an agent capability: demand it with `RUNNER_FLAVOR -equals <flavor>`.
+FROM base AS nodejs
+# User-owned global prefix so `npm i -g` works without root.
+ENV RUNNER_FLAVOR=nodejs \
+    NPM_CONFIG_PREFIX=/home/agent/.npm-global \
+    PATH=/home/agent/.npm-global/bin:$PATH
+USER root
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh nodejs
+USER agent
+RUN node -v && npm -v && pnpm -v
+
+FROM base AS dotnet
+ENV RUNNER_FLAVOR=dotnet \
+    DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1
+USER root
+# Agent-owned so actions/setup-dotnet / UseDotNet can add SDKs next to the baked one.
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh dotnet && \
+    chown -R agent:agent "$DOTNET_ROOT"
+USER agent
+RUN dotnet --info && test -w "$DOTNET_ROOT"
+
+FROM nodejs AS pulumi
+ENV RUNNER_FLAVOR=pulumi \
+    PULUMI_SKIP_UPDATE_CHECK=true
+USER root
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh pulumi kube
+USER agent
+RUN pulumi version && command -v pulumi-language-nodejs && \
+    helm version --short && kubectl version --client && kubelogin --version

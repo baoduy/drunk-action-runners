@@ -30,17 +30,20 @@ cleanup() {
     echo 'Running in placeholder mode, skipping cleanup'
     return
   fi
-  if [ -e config.sh ]; then
+  # .agent exists only once config.sh registered the agent; nothing to remove before that.
+  if [ -e .agent ]; then
     print_header "Cleanup. Removing Azure Pipelines agent..."
 
     # If the agent has some running jobs, the configuration removal process will fail.
     # So, give it some time to finish the job.
-    while true; do
-      ./config.sh remove --unattended --auth PAT --token $(cat "$AZP_TOKEN_FILE") && break
+    # shortcut: ~5 min cap; ACA kills the replica after its termination grace period anyway.
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      ./config.sh remove --unattended --auth PAT --token "$(cat "$AZP_TOKEN_FILE")" && return
 
-      echo "Retrying in 30 seconds..."
+      echo "Retrying in 30 seconds... ($attempt/10)"
       sleep 30
     done
+    echo 1>&2 "warning: could not remove agent registration; remove it from the pool manually"
   fi
 }
 
@@ -53,40 +56,46 @@ print_header() {
 # Let the agent ignore the token env variables
 export VSO_AGENT_IGNORE=AZP_TOKEN,AZP_TOKEN_FILE
 
-# The Azure DevOps package feed wants 'linux-x64' / 'linux-arm64' / 'linux-arm'.
-# Detect at runtime so no build arg has to be threaded through the image.
-case "$(uname -m)" in
-  x86_64)  AZP_AGENT_PLATFORM=linux-x64 ;;
-  aarch64) AZP_AGENT_PLATFORM=linux-arm64 ;;
-  armv7l)  AZP_AGENT_PLATFORM=linux-arm ;;
-  *)
-    echo 1>&2 "error: unsupported architecture $(uname -m)"
+# The agent is baked into the image; download it only for an image built without it.
+if [ -x ./config.sh ]; then
+  print_header "1. Using the Azure Pipelines agent baked into the image"
+else
+  # The Azure DevOps package feed wants 'linux-x64' / 'linux-arm64' / 'linux-arm'.
+  # Detect at runtime so no build arg has to be threaded through the image.
+  case "$(uname -m)" in
+    x86_64)  AZP_AGENT_PLATFORM=linux-x64 ;;
+    aarch64) AZP_AGENT_PLATFORM=linux-arm64 ;;
+    armv7l)  AZP_AGENT_PLATFORM=linux-arm ;;
+    *)
+      echo 1>&2 "error: unsupported architecture $(uname -m)"
+      exit 1
+      ;;
+  esac
+
+  print_header "1. Determining matching Azure Pipelines agent ($AZP_AGENT_PLATFORM)..."
+
+  AZP_AGENT_PACKAGES=$(curl -LsS \
+      -u "user:$(cat "$AZP_TOKEN_FILE")" \
+      -H 'Accept:application/json;' \
+      "$AZP_URL/_apis/distributedtask/packages/agent?platform=$AZP_AGENT_PLATFORM&top=1")
+
+  AZP_AGENT_PACKAGE_LATEST_URL=$(echo "$AZP_AGENT_PACKAGES" | jq -r '.value[0].downloadUrl')
+
+  if [ -z "$AZP_AGENT_PACKAGE_LATEST_URL" -o "$AZP_AGENT_PACKAGE_LATEST_URL" == "null" ]; then
+    echo 1>&2 "error: could not determine a matching Azure Pipelines agent"
+    echo 1>&2 "check that account '$AZP_URL' is correct and the token is valid for that account"
     exit 1
-    ;;
-esac
+  fi
 
-print_header "1. Determining matching Azure Pipelines agent ($AZP_AGENT_PLATFORM)..."
-
-AZP_AGENT_PACKAGES=$(curl -LsS \
-    -u user:$(cat "$AZP_TOKEN_FILE") \
-    -H 'Accept:application/json;' \
-    "$AZP_URL/_apis/distributedtask/packages/agent?platform=$AZP_AGENT_PLATFORM&top=1")
-
-AZP_AGENT_PACKAGE_LATEST_URL=$(echo "$AZP_AGENT_PACKAGES" | jq -r '.value[0].downloadUrl')
-
-if [ -z "$AZP_AGENT_PACKAGE_LATEST_URL" -o "$AZP_AGENT_PACKAGE_LATEST_URL" == "null" ]; then
-  echo 1>&2 "error: could not determine a matching Azure Pipelines agent"
-  echo 1>&2 "check that account '$AZP_URL' is correct and the token is valid for that account"
-  exit 1
+  print_header "2. Downloading and extracting Azure Pipelines agent..."
+  echo "Agent package URL: $AZP_AGENT_PACKAGE_LATEST_URL"
+  curl -fLsS "$AZP_AGENT_PACKAGE_LATEST_URL" | tar -xz & wait $!
 fi
-
-print_header "2. Downloading and extracting Azure Pipelines agent..."
-echo "Agent package URL: $AZP_AGENT_PACKAGE_LATEST_URL"
-curl -LsS $AZP_AGENT_PACKAGE_LATEST_URL | tar -xz & wait $!
 
 source ./env.sh
 
-trap 'cleanup; exit 0' EXIT
+# Keep the real exit code so a failed registration fails the ACA job execution.
+trap 'rc=$?; cleanup; exit $rc' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
@@ -96,7 +105,7 @@ print_header "3. Configuring Azure Pipelines agent..."
   --agent "${AZP_AGENT_NAME:-$(hostname)}" \
   --url "$AZP_URL" \
   --auth PAT \
-  --token $(cat "$AZP_TOKEN_FILE") \
+  --token "$(cat "$AZP_TOKEN_FILE")" \
   --pool "${AZP_POOL:-Default}" \
   --work "${AZP_WORK:-_work}" \
   --replace \
@@ -108,14 +117,11 @@ trap 'cleanup; exit 0' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-chmod +x ./run.sh
-
-
 # If $AZP_PLACEHOLDER is set, skipping running the agent
 if [ -n "$AZP_PLACEHOLDER" ]; then
   echo 'Running in placeholder mode, skipping running the agent'
 else
-  # To be aware of TERM and INT signals call run.sh
-  # Running it with the --once flag at the end will shut down the agent after the build is executed
-  ./run.sh --once & wait $!
+  # run-docker.sh is the container launcher: it re-runs the agent after a self-update
+  # (exit code 3/4). --once shuts the agent down after one job.
+  ./run-docker.sh --once & wait $!
 fi

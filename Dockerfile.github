@@ -1,35 +1,55 @@
-# GitHub Actions self-hosted runner.
-# Pinned base; see https://github.com/actions/runner/releases
+# GitHub Actions self-hosted runner. Build one flavor with --target:
+#   base | nodejs | dotnet | pulumi (nodejs + pulumi + helm/kubectl/kubelogin)
+# Every flavor: Azure CLI, gh, git, jq, curl, zip/unzip, ssh, python3, sudo.
 # No --platform=$BUILDPLATFORM: that pin makes every arch tag contain
 # build-host binaries.
-FROM ghcr.io/actions/actions-runner:2.337.0
+# CI passes the latest runner release; the default is for local builds.
+# https://github.com/actions/runner/releases
+ARG RUNNER_VERSION=2.339.1
+FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION} AS base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+# entrypoint.sh registers the runner with this label (override with RUNNER_LABELS).
+ENV RUNNER_FLAVOR=base
+
 USER root
 
-# Microsoft's apt key is stored ASCII-armored so gnupg is not needed at build time.
-RUN export DEBIAN_FRONTEND=noninteractive && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        jq \
-        libatomic1 && \
-    install -d -m 0755 /etc/apt/keyrings && \
-    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
-        -o /etc/apt/keyrings/microsoft.asc && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ $(. /etc/os-release && echo "$VERSION_CODENAME") main" \
-        > /etc/apt/sources.list.d/azure-cli.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends azure-cli && \
-    apt-get purge -y --auto-remove && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* && \
-    find /opt/az -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh base
 
 COPY --chown=runner:runner --chmod=0755 github-actions-runner/entrypoint.sh ./entrypoint.sh
 
 USER runner
 
 ENTRYPOINT ["./entrypoint.sh"]
+
+FROM base AS nodejs
+# User-owned global prefix so `npm i -g` works without root.
+ENV RUNNER_FLAVOR=nodejs \
+    NPM_CONFIG_PREFIX=/home/runner/.npm-global \
+    PATH=/home/runner/.npm-global/bin:$PATH
+USER root
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh nodejs
+USER runner
+RUN node -v && npm -v && pnpm -v
+
+FROM base AS dotnet
+ENV RUNNER_FLAVOR=dotnet \
+    DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1
+USER root
+# Runner-owned so actions/setup-dotnet can add SDKs next to the baked one.
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh dotnet && \
+    chown -R runner:runner "$DOTNET_ROOT"
+USER runner
+RUN dotnet --info && test -w "$DOTNET_ROOT"
+
+FROM nodejs AS pulumi
+ENV RUNNER_FLAVOR=pulumi \
+    PULUMI_SKIP_UPDATE_CHECK=true
+USER root
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh pulumi kube
+USER runner
+RUN pulumi version && command -v pulumi-language-nodejs && \
+    helm version --short && kubectl version --client && kubelogin --version

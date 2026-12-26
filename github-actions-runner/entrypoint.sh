@@ -25,7 +25,9 @@ fi
 # The PAT is no longer needed; keep it out of the job environment.
 unset GITHUB_PAT
 
-./config.sh --url "$GH_URL" --token "$REGISTRATION_TOKEN" --unattended --ephemeral
+# Label with the image flavor so workflows can pick one: runs-on: [self-hosted, pulumi]
+./config.sh --url "$GH_URL" --token "$REGISTRATION_TOKEN" --unattended --ephemeral \
+  --labels "${RUNNER_LABELS:-${RUNNER_FLAVOR:-base}}"
 
 # --ephemeral makes run.sh exit after a single job, which is what an
 # Azure Container Apps job expects.
