@@ -6,9 +6,36 @@ if [ -z "$AZP_URL" ]; then
   exit 1
 fi
 
-if [ -z "$AZP_TOKEN_FILE" ]; then
+# Writes an Azure DevOps token from the container's managed identity to $AZP_TOKEN_FILE.
+# AZP_MANAGED_IDENTITY: "system", or the client ID of a user-assigned identity.
+fetch_mi_token() {
+  # shortcut: Container Apps / App Service identity endpoint only; add IMDS (169.254.169.254) to run on VMs or AKS.
+  if [ -z "$IDENTITY_ENDPOINT" ] || [ -z "$IDENTITY_HEADER" ]; then
+    echo 1>&2 "error: AZP_MANAGED_IDENTITY is set but no managed identity is assigned to this container"
+    return 1
+  fi
+  local client_id="" token
+  if [ "$AZP_MANAGED_IDENTITY" != "system" ]; then
+    client_id="&client_id=$AZP_MANAGED_IDENTITY"
+  fi
+  # 499b84ac-... is Azure DevOps' Entra resource ID.
+  token=$(curl -fsS -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
+    "$IDENTITY_ENDPOINT?resource=499b84ac-1321-427f-aa17-267ca6975798&api-version=2019-08-01$client_id" \
+    | jq -r '.access_token')
+  if [ -z "$token" ] || [ "$token" = "null" ]; then
+    echo 1>&2 "error: could not get an Azure DevOps token from the managed identity"
+    return 1
+  fi
+  (umask 077 && printf '%s' "$token" > "$AZP_TOKEN_FILE")
+}
+
+if [ -n "$AZP_MANAGED_IDENTITY" ]; then
+  echo "Using managed identity ($AZP_MANAGED_IDENTITY) for Azure DevOps"
+  AZP_TOKEN_FILE=/azp/.token
+  fetch_mi_token
+elif [ -z "$AZP_TOKEN_FILE" ]; then
   if [ -z "$AZP_TOKEN" ]; then
-    echo 1>&2 "error: missing AZP_TOKEN environment variable"
+    echo 1>&2 "error: missing AZP_TOKEN (or AZP_MANAGED_IDENTITY) environment variable"
     exit 1
   fi
 
@@ -25,6 +52,8 @@ fi
 export AGENT_ALLOW_RUNASROOT="1"
 
 cleanup() {
+  # Run once: an INT/TERM trap calls this, then its exit would fire the EXIT trap again.
+  trap '' EXIT
   # If $AZP_PLACEHOLDER is set, skip cleanup
   if [ -n "$AZP_PLACEHOLDER" ]; then
     echo 'Running in placeholder mode, skipping cleanup'
@@ -33,6 +62,11 @@ cleanup() {
   # .agent exists only once config.sh registered the agent; nothing to remove before that.
   if [ -e .agent ]; then
     print_header "Cleanup. Removing Azure Pipelines agent..."
+
+    # The startup token may have expired during a long job.
+    if [ -n "$AZP_MANAGED_IDENTITY" ] && ! fetch_mi_token; then
+      echo 1>&2 "warning: token refresh failed; trying removal with the startup token"
+    fi
 
     # If the agent has some running jobs, the configuration removal process will fail.
     # So, give it some time to finish the job.
@@ -94,7 +128,7 @@ fi
 
 source ./env.sh
 
-# Keep the real exit code so a failed registration fails the ACA job execution.
+# Keep the real exit code so a failed registration or agent run fails the ACA job execution.
 trap 'rc=$?; cleanup; exit $rc' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
@@ -113,15 +147,12 @@ print_header "3. Configuring Azure Pipelines agent..."
 
 print_header "4. Running Azure Pipelines agent..."
 
-trap 'cleanup; exit 0' EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-
 # If $AZP_PLACEHOLDER is set, skipping running the agent
 if [ -n "$AZP_PLACEHOLDER" ]; then
   echo 'Running in placeholder mode, skipping running the agent'
 else
   # run-docker.sh is the container launcher: it re-runs the agent after a self-update
   # (exit code 3/4). --once shuts the agent down after one job.
-  ./run-docker.sh --once & wait $!
+  # Called via bash: the agent tarball ships run-docker.sh without the exec bit.
+  bash ./run-docker.sh --once & wait $!
 fi

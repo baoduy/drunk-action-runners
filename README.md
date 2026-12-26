@@ -50,12 +50,26 @@ Set these on the container (store the tokens as Container Apps secrets). The con
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `AZP_URL` | yes | Organization URL, e.g. `https://dev.azure.com/<org>`. |
-| `AZP_TOKEN` | yes, unless `AZP_TOKEN_FILE` | PAT with `Agent Pools: Read & manage`. Hidden from pipeline jobs. |
-| `AZP_TOKEN_FILE` | no | Path to a file holding the PAT, used instead of `AZP_TOKEN`. |
+| `AZP_TOKEN` | one of these three | PAT with `Agent Pools: Read & manage`. Hidden from pipeline jobs. |
+| `AZP_TOKEN_FILE` | one of these three | Path to a file holding the PAT, used instead of `AZP_TOKEN`. |
+| `AZP_MANAGED_IDENTITY` | one of these three | Sign in with the job's managed identity instead of a PAT: `system`, or a user-assigned identity's client ID. See below. |
 | `AZP_POOL` | no | Agent pool name. Default: `Default`. |
 | `AZP_AGENT_NAME` | no | Agent name. Default: the container hostname. |
 | `AZP_WORK` | no | Work directory. Default: `/azp/_work`. |
 | `AZP_PLACEHOLDER` | no | Set to `1` to register the agent and exit without running a job, leaving it in the pool so KEDA can scale from zero. |
+
+#### Managed identity instead of a PAT (optional)
+
+No PAT to rotate and no secret to store. The agent gets an Azure DevOps token from the Container Apps
+identity endpoint at startup, and a fresh one before it unregisters.
+
+1. Assign a system- or user-assigned managed identity to the Container Apps job.
+2. In Azure DevOps, add that identity to the organization (Organization settings → Users).
+3. In the agent pool (Organization settings → Agent pools → your pool → Security), give the identity the **Administrator** role so it can register and remove agents.
+4. Set `AZP_MANAGED_IDENTITY=system`, or the identity's client ID for a user-assigned identity, and leave `AZP_TOKEN` unset.
+
+The KEDA `azure-pipelines` scale rule authenticates on its own, so give it its own credentials.
+Pipeline jobs on the agent can also request tokens as this identity, so grant it only what your pipelines may use.
 
 `RUNNER_FLAVOR` is set by each image (and becomes an Azure DevOps agent capability); don't override it.
 
