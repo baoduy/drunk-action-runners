@@ -5,6 +5,11 @@ See the [tutorial](https://learn.microsoft.com/azure/container-apps/tutorial-ci-
 
 ## Images
 
+Usage guide per image (also shown as the Docker Hub overview):
+[github-actions-runner](github-actions-runner/README.md) ·
+[azure-devops-runner](azure-pipelines-agent/README.md) ·
+[multica-agent](multica-agent/README.md)
+
 Runner images, published to Docker Hub and GHCR for `linux/amd64` and `linux/arm64`:
 `azure-devops-runner` (Azure Pipelines agent) and `github-actions-runner` (GitHub Actions runner).
 Every flavor has the Azure CLI, GitHub CLI (`gh`), git, jq, curl, zip/unzip, ssh, python3, tzdata,
@@ -77,7 +82,7 @@ Pipeline jobs on the agent can also request tokens as this identity, so grant it
 
 A long-running [Multica](https://github.com/multica-ai/multica) agent daemon for Azure and Cloudflare work, on
 `node:26-bookworm-slim` with the Azure CLI, Cloudflare `wrangler`, Claude Code (the agent CLI the daemon runs),
-git, jq, ssh and `multica`. At start it logs in with `MULTICA_TOKEN`, removes it from the environment and runs
+git, jq, ssh, `npm`/`npx`, `python3`/`uv`/`uvx` (for MCP servers) and `multica`. At start it logs in with `MULTICA_TOKEN`, removes it from the environment and runs
 `multica daemon start --foreground`. Tags: `latest`, `<ver>`. Local build: `docker buildx build -f Dockerfile.multica .`
 
 Deploy it as a Container App (not a job) with min replicas 1, since the daemon polls Multica for work.
