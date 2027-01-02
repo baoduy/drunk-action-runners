@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs CI toolchains into a runner image. Shared by both Dockerfiles.
-# Usage: install.sh base|nodejs|dotnet|pulumi|kube ...   (run as root)
+# Usage: install.sh base|nodejs|dotnet|pulumi|kube|multica ...   (run as root)
 # Unpinned tools resolve to their latest release, so every rebuild picks up new versions.
 set -euo pipefail
 
@@ -31,6 +31,7 @@ for tool in "$@"; do
       echo "deb [arch=$arch signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" \
         > /etc/apt/sources.list.d/github-cli.list
       apt-get update
+      apt-get upgrade -y   # base image packages too, not only what is installed below
       apt-get install -y --no-install-recommends \
         azure-cli gh git iputils-ping jq libatomic1 libicu74 lsb-release \
         openssh-client python3 sudo tzdata unzip xz-utils zip
@@ -84,8 +85,18 @@ for tool in "$@"; do
       unzip -q "$file"
       install -m 0755 "bin/linux_${arch}/kubelogin" /usr/local/bin/kubelogin
       ;;
+    multica)
+      # Multica agent daemon CLI. Latest tag from the release redirect (no API rate limit).
+      tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/multica-ai/multica/releases/latest)"
+      tag="${tag##*/}"
+      file="multica-cli-${tag#v}-linux-${arch}.tar.gz"
+      curl -fsSLO "https://github.com/multica-ai/multica/releases/download/$tag/$file"
+      curl -fsSL "https://github.com/multica-ai/multica/releases/download/$tag/checksums.txt" \
+        | grep " ${file}\$" | sha256sum -c -
+      tar -xzf "$file" -C /usr/local/bin --no-same-owner multica
+      ;;
     *)
-      echo 1>&2 "usage: $0 base|nodejs|dotnet|pulumi|kube ..."
+      echo 1>&2 "usage: $0 base|nodejs|dotnet|pulumi|kube|multica ..."
       exit 1
       ;;
   esac
