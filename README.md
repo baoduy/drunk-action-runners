@@ -5,7 +5,7 @@ See the [tutorial](https://learn.microsoft.com/azure/container-apps/tutorial-ci-
 
 ## Images
 
-Two images, published to Docker Hub and GHCR for `linux/amd64` and `linux/arm64`:
+Runner images, published to Docker Hub and GHCR for `linux/amd64` and `linux/arm64`:
 `azure-devops-runner` (Azure Pipelines agent) and `github-actions-runner` (GitHub Actions runner).
 Every flavor has the Azure CLI, GitHub CLI (`gh`), git, jq, curl, zip/unzip, ssh, python3, tzdata,
 and passwordless `sudo` for the runner user (so a job can `sudo apt-get install` anything missing).
@@ -72,6 +72,25 @@ The KEDA `azure-pipelines` scale rule authenticates on its own, so give it its o
 Pipeline jobs on the agent can also request tokens as this identity, so grant it only what your pipelines may use.
 
 `RUNNER_FLAVOR` is set by each image (and becomes an Azure DevOps agent capability); don't override it.
+
+### Multica agent (`multica-agent`)
+
+A long-running [Multica](https://github.com/multica-ai/multica) agent daemon for Azure and Cloudflare work, on
+`node:26-bookworm-slim` with the Azure CLI, Cloudflare `wrangler`, Claude Code (the agent CLI the daemon runs),
+git, jq, ssh and `multica`. At start it logs in with `MULTICA_TOKEN`, removes it from the environment and runs
+`multica daemon start --foreground`. Tags: `latest`, `<ver>`. Local build: `docker buildx build -f Dockerfile.multica .`
+
+Deploy it as a Container App (not a job) with min replicas 1, since the daemon polls Multica for work.
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `MULTICA_TOKEN` | yes | Multica personal access token (`mul_...`, Settings → API Tokens). Removed from the environment before the daemon starts. |
+| `ANTHROPIC_API_KEY` | yes (or `CLAUDE_CODE_OAUTH_TOKEN`) | Lets Claude Code run the tasks. |
+| `MULTICA_SERVER_URL` / `MULTICA_APP_URL` | no | Self-hosted Multica. Default: Multica Cloud. |
+| `MULTICA_DAEMON_ID` | no | Set a stable value so a restarted replica reuses its runtime instead of registering a new one. |
+| `MULTICA_DAEMON_MAX_CONCURRENT_TASKS` | no | Default 20; lower it to fit the replica's CPU and memory. |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | for Cloudflare work | Used by `wrangler`. |
+| `AZURE_CLIENT_ID` etc. | for Azure work | Sign in the way your tasks expect, e.g. `az login --identity` with the app's managed identity. |
 
 ### Limits on Azure Container Apps
 

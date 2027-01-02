@@ -5,7 +5,7 @@ on:
     branches: ["main"]
   workflow_dispatch: {}
   schedule:
-    - cron: "0 2 1 * *" # monthly: pick up OS, Azure CLI, Node/.NET patch and security updates
+    - cron: "0 2 1 * *" # monthly, 02:00 UTC on the 1st: OS security patches + latest tools. Runs on the default branch.
 
 # Prevent multiple runs and cancel in-progress runs when new commits are pushed
 concurrency:
@@ -18,6 +18,9 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # keepalive below
     outputs:
       version: ${{ steps.version.outputs.version }}
       agent_version: ${{ steps.azp.outputs.agent_version }}
@@ -44,6 +47,13 @@ jobs:
           else patch=$((patch + 1)); fi
           echo "version=$major.$minor.$patch" >> "$GITHUB_OUTPUT"
           echo "${last:-none} -> $major.$minor.$patch"
+
+      # GitHub disables schedules in public repos after 60 days without a commit;
+      # re-enabling from a run resets that clock so the monthly rebuild keeps firing.
+      - name: Keep the monthly schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build-images.yaml/enable"
 
       # Every build bakes the newest Azure Pipelines agent (checksums from its release notes)
       # and the newest GitHub runner base image.
@@ -82,6 +92,14 @@ jobs:
         platform:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
+        # Single-flavor image: its only stage is named base, so it gets :latest / :<version>.
+        include:
+          - image: { file: Dockerfile.multica, name: multica-agent }
+            flavor: base
+            platform: { arch: amd64, runner: ubuntu-24.04 }
+          - image: { file: Dockerfile.multica, name: multica-agent }
+            flavor: base
+            platform: { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v7
 
@@ -108,8 +126,9 @@ jobs:
           file: ./${{ matrix.image.file }}
           target: ${{ matrix.flavor }}
           platforms: linux/${{ matrix.platform.arch }}
-          # Scheduled runs skip the layer cache, or unchanged files would reuse stale apt/tool layers.
-          no-cache: ${{ github.event_name == 'schedule' }}
+          # Never reuse layers: every build (push, manual, monthly) re-resolves the OS packages
+          # and every tool to its latest release, even when no file changed.
+          no-cache: true
           pull: true
           # AZP_* only matter to Dockerfile.azure-pipelines, RUNNER_VERSION to Dockerfile.github.
           build-args: |
@@ -117,8 +136,6 @@ jobs:
             AZP_AGENT_VERSION=${{ needs.version.outputs.agent_version }}
             AZP_AGENT_SHA256_X64=${{ needs.version.outputs.agent_sha_x64 }}
             AZP_AGENT_SHA256_ARM64=${{ needs.version.outputs.agent_sha_arm64 }}
-          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.flavor }}-${{ matrix.platform.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.flavor }}-${{ matrix.platform.arch }}
           outputs: type=image,"name=${{ secrets.DOCKER_USERNAME }}/${{ matrix.image.name }},ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}",push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest
@@ -146,6 +163,8 @@ jobs:
       matrix:
         image: [azure-devops-runner, github-actions-runner]
         flavor: [base, nodejs, dotnet, pulumi]
+        include:
+          - { image: multica-agent, flavor: base }
     env:
       # base keeps the original :latest / :<version> tags so existing jobs keep working;
       # flavors are tags in the same repo: :<flavor> / :<flavor>-<version>.

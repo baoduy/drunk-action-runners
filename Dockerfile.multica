@@ -1,0 +1,38 @@
+# Multica agent daemon for Azure and Cloudflare work:
+# Node.js + Azure CLI + Cloudflare wrangler + Claude Code (the agent the daemon runs) + multica.
+# The container logs in with MULTICA_TOKEN and runs `multica daemon start --foreground`.
+# bookworm, not trixie: Microsoft's azure-cli apt repo has no trixie build yet.
+FROM node:26-bookworm-slim AS base
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# The image is rebuilt monthly; root-owned binaries can't self-update as the node user anyway.
+ENV MULTICA_DAEMON_AUTO_UPDATE=false \
+    DISABLE_AUTOUPDATER=1
+
+RUN export DEBIAN_FRONTEND=noninteractive && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git jq openssh-client tini && \
+    install -d -m 0755 /etc/apt/keyrings && \
+    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /etc/apt/keyrings/microsoft.asc && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ bookworm main" \
+      > /etc/apt/sources.list.d/azure-cli.list && \
+    apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends azure-cli && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* && \
+    find /opt/az -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/install.sh multica && \
+    npm install -g wrangler @anthropic-ai/claude-code && \
+    npm cache clean --force
+
+COPY --chmod=0755 multica-agent/entrypoint.sh /usr/local/bin/multica-entrypoint
+
+USER node
+WORKDIR /home/node
+RUN az version && wrangler --version && claude --version && multica version
+
+# tini reaps the agent CLIs' child processes (Container Apps has no --init).
+ENTRYPOINT ["/usr/bin/tini", "--", "multica-entrypoint"]
