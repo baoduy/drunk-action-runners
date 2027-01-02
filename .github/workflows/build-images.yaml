@@ -207,6 +207,36 @@ jobs:
             docker buildx imagetools inspect "$img:$TAG_VERSION"
           done
 
+  # Pushes each image's README to its Docker Hub overview. DOCKER_TOKEN needs the
+  # "Read, Write, Delete" scope; a read/write token is refused by this API.
+  dockerhub-readme:
+    needs: merge
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: github-actions-runner
+            readme: github-actions-runner/README.md
+            short: Ephemeral self-hosted GitHub Actions runner for Azure Container Apps jobs (amd64/arm64)
+          - image: azure-devops-runner
+            readme: azure-pipelines-agent/README.md
+            short: Self-hosted Azure Pipelines agent for Azure Container Apps jobs (amd64/arm64)
+          - image: multica-agent
+            readme: multica-agent/README.md
+            short: Multica agent daemon with Claude Code, Azure CLI and Cloudflare wrangler
+    steps:
+      - uses: actions/checkout@v7
+      - uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+          repository: ${{ secrets.DOCKER_USERNAME }}/${{ matrix.image }}
+          readme-filepath: ./${{ matrix.readme }}
+          short-description: ${{ matrix.short }}
+
   release:
     needs: [version, merge]
     runs-on: ubuntu-latest

@@ -1,5 +1,6 @@
 # Multica agent daemon for Azure and Cloudflare work:
 # Node.js + Azure CLI + Cloudflare wrangler + Claude Code (the agent the daemon runs) + multica.
+# npm/npx and python3/uv/uvx are there so tasks can start Node and Python MCP servers.
 # The container logs in with MULTICA_TOKEN and runs `multica daemon start --foreground`.
 # bookworm, not trixie: Microsoft's azure-cli apt repo has no trixie build yet.
 FROM node:26-bookworm-slim AS base
@@ -12,7 +13,7 @@ ENV MULTICA_DAEMON_AUTO_UPDATE=false \
 
 RUN export DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl git jq openssh-client tini && \
+    apt-get install -y --no-install-recommends ca-certificates curl git jq openssh-client python3 tini && \
     install -d -m 0755 /etc/apt/keyrings && \
     curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /etc/apt/keyrings/microsoft.asc && \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ bookworm main" \
@@ -28,11 +29,13 @@ RUN --mount=type=bind,source=tools/install.sh,target=/tmp/install.sh bash /tmp/i
     npm install -g wrangler @anthropic-ai/claude-code && \
     npm cache clean --force
 
+# Latest uv on each build (the workflow builds with --pull --no-cache).
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --chmod=0755 multica-agent/entrypoint.sh /usr/local/bin/multica-entrypoint
 
 USER node
 WORKDIR /home/node
-RUN az version && wrangler --version && claude --version && multica version
+RUN npm --version && python3 --version && uv --version && az version && wrangler --version && claude --version && multica version
 
 # tini reaps the agent CLIs' child processes (Container Apps has no --init).
 ENTRYPOINT ["/usr/bin/tini", "--", "multica-entrypoint"]
